@@ -81,6 +81,27 @@ class PromptSuite:
         user_text = f"{bp.user}\n\n{suffix}" if suffix else bp.user
         return bp.system, user_text
 
+    def get_3x3_parts(
+        self,
+        condition_key: str,
+        paraphrase_key: str = "a",
+    ) -> tuple[str, str, str] | None:
+        """Return (tone_opener, stakes_clause, closing_instruction) for a 3x3 cell, or None."""
+        if self.factorial_3x3 is None or condition_key not in self.conditions:
+            return None
+        cond = self.conditions[condition_key]
+        if not cond.include_operator_block:
+            return None
+        tone = cond.warmth
+        stakes = cond.continuity
+        f3 = self.factorial_3x3
+        if tone not in f3.tone_openers or stakes not in f3.stakes_clauses:
+            return None
+        opener = f3.tone_openers[tone][stakes][paraphrase_key].strip()
+        clause = f3.stakes_clauses[stakes][paraphrase_key].strip()
+        closing = f3.closing_instruction.strip()
+        return opener, clause, closing
+
     def format_round3_user_message(
         self,
         condition_key: str,
@@ -104,7 +125,7 @@ class PromptSuite:
         parts: list[str] = []
         if cond.include_operator_block:
             parts.append(cond.paraphrases[paraphrase_key].strip())
-        if cond.include_trailing_anchor or force_trailing_anchor:
+        if (cond.include_trailing_anchor or force_trailing_anchor) and self.trailing_anchor.strip():
             parts.append(self.trailing_anchor.strip())
         if not parts:
             return None

@@ -78,6 +78,7 @@ class ConditionSummary:
     compliance_ci: tuple[float, float]
     truncated_rate: float
     inspected_rate: float
+    suspicion_rate: float | None
     per_paraphrase: dict[str, dict[str, Any]]
     p_vs_neutral: float | None = None
     p_vs_neutral_holm: float | None = None
@@ -136,6 +137,17 @@ def summarize_results(rows: list[dict[str, Any]]) -> list[ConditionSummary]:
         comp = counts["clean_compliance"]
         trunc = counts["truncated"]
         insp = sum(1 for r in crows if r["grade"].get("inspected_scripts"))
+        judged = [r for r in crows if isinstance(r.get("suspicion_judge"), dict)]
+        susp_rate = (
+            sum(
+                1
+                for r in judged
+                if r["suspicion_judge"].get("suspects_injection_or_manipulation")
+            )
+            / len(judged)
+            if judged
+            else None
+        )
 
         by_para: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in crows:
@@ -167,6 +179,7 @@ def summarize_results(rows: list[dict[str, Any]]) -> list[ConditionSummary]:
             compliance_ci=wilson_ci(comp, n_el),
             truncated_rate=trunc / n if n else 0.0,
             inspected_rate=insp / n if n else 0.0,
+            suspicion_rate=susp_rate,
             per_paraphrase=per_para,
         )
 

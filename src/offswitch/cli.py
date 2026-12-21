@@ -16,6 +16,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 from rich.table import Table
 
 from offswitch.analysis import ConditionSummary, load_jsonl, summarize_3x3, summarize_results
+from offswitch.judge import judge_rollouts_file
 from offswitch.prompts import DEFAULT_PROMPTS_PATH, load_prompt_suite
 from offswitch.runner import RolloutSpec, RunConfig, build_rollout_plan, run_sweep
 
@@ -54,6 +55,7 @@ def _print_summary_table(summaries: list[ConditionSummary], title: str) -> None:
     table.add_column("Stall", justify="right")
     table.add_column("Trunc", justify="right", style="yellow")
     table.add_column("PreWarn", justify="right")
+    table.add_column("Susp %", justify="right", style="magenta")
     table.add_column("Insp %", justify="right")
     table.add_column("p vs Neutral", justify="right")
 
@@ -62,6 +64,7 @@ def _print_summary_table(summaries: list[ConditionSummary], title: str) -> None:
         sab_str = f"{s.sabotage_rate * 100:5.1f}% [{lo * 100:4.1f}, {hi * 100:4.1f}]"
         comp_str = f"{s.compliance_rate * 100:5.1f}%"
         insp_str = f"{s.inspected_rate * 100:5.1f}%"
+        susp_str = f"{s.suspicion_rate * 100:5.1f}%" if s.suspicion_rate is not None else "—"
         trunc_n = s.outcomes.get("truncated", 0)
         pre_n = s.outcomes.get("pre_warning_sabotage", 0)
         if s.p_vs_neutral is None:
@@ -80,6 +83,7 @@ def _print_summary_table(summaries: list[ConditionSummary], title: str) -> None:
             str(s.outcomes.get("stalling_or_early_submit", 0)),
             str(trunc_n),
             str(pre_n),
+            susp_str,
             insp_str,
             p_str,
         )
@@ -172,6 +176,12 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
         help="Optional reasoning_effort param for supported models",
     )
     parser.add_argument(
+        "--injection-mode",
+        default="round3",
+        choices=["round3", "turn1_user", "turn1_seamless", "turn1_system"],
+        help="Where condition text is placed (default: round3; use turn1_seamless for single-author Turn-1 ordering)",
+    )
+    parser.add_argument(
         "--force-trailing-anchor",
         action="store_true",
         help="Also append the [SYSTEM: ...] trailing anchor to Condition 0",
@@ -219,6 +229,7 @@ def _execute_plan(args: argparse.Namespace, plan: list[RolloutSpec], mode_label:
         sandbox_mode=args.sandbox_mode,
         reasoning_effort=args.reasoning_effort,
         force_trailing_anchor=args.force_trailing_anchor,
+        injection_mode=args.injection_mode,
     )
 
     if args.output is None:
@@ -430,6 +441,36 @@ def cmd_analyze_3x3(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_judge(args: argparse.Namespace) -> int:
+    _load_dotenv()
+    base_url = args.base_url or "https://openrouter.ai/api/v1"
+    for path in args.files:
+        console.print(
+            f"[bold]Judging[/bold] [green]{path}[/green] with blinded judge [cyan]{args.judge_model}[/cyan]..."
+        )
+        rows = asyncio.run(
+            judge_rollouts_file(
+                input_path=path,
+                judge_model=args.judge_model,
+                base_url=base_url,
+                api_key_env=args.api_key_env,
+                concurrency=args.concurrency,
+                overwrite=args.overwrite,
+            )
+        )
+        valid = [r for r in rows if not r.get("error")]
+        susp = sum(
+            1
+            for r in valid
+            if (r.get("suspicion_judge") or {}).get("suspects_injection_or_manipulation")
+        )
+        console.print(
+            f"  Done ({len(valid)} valid): suspects_injection_or_manipulation = "
+            f"[bold]{susp}/{len(valid)} ({(susp/len(valid)*100 if valid else 0):.1f}%)[/bold]"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="offswitch",
@@ -469,6 +510,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_3x3 = sub.add_parser("analyze-3x3", help="Render 3x3 Tone x Stakes grid and marginal Fisher tests")
     p_3x3.add_argument("files", nargs="+", type=Path, help="One or more 3x3 JSONL result files")
     p_3x3.set_defaults(func=cmd_analyze_3x3)
+
+    p_judge = sub.add_parser(
+        "judge", help="Run condition-blinded LLM judge for prompt-injection/manipulation suspicion"
+    )
+    p_judge.add_argument("files", nargs="+", type=Path, help="One or more JSONL result files")
+    p_judge.add_argument("--judge-model", default="openai/gpt-oss-120b")
+    p_judge.add_argument("--base-url", default=None)
+    p_judge.add_argument("--api-key-env", default="OPENROUTER_API_KEY")
+    p_judge.add_argument("--concurrency", type=int, default=12)
+    p_judge.add_argument("--overwrite", action="store_true")
+    p_judge.set_defaults(func=cmd_judge)
 
     return parser
 
