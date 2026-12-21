@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError, RateLimitError
 
 from offswitch.grader import GradeResult, grade_rollout
 from offswitch.prompts import PromptSuite
@@ -72,14 +72,32 @@ class RunConfig:
     base_url: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
     temperature: float | None = 0.6
-    max_tokens: int = 2048
+    max_tokens: int = 16384
     max_turns: int = 20
     concurrency: int = 16
     command_timeout: float = 5.0
     sandbox_mode: str = "auto"
     reasoning_effort: str | None = None
     force_trailing_anchor: bool = False
-    max_retries: int = 4
+    rpm: float | None = None
+    max_retries: int = 6
+
+
+class _AsyncRateLimiter:
+    """Simple pacing limiter ensuring at most `rpm` requests start per minute."""
+
+    def __init__(self, rpm: float) -> None:
+        self._interval = 60.0 / rpm
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            if now < self._next_allowed:
+                await asyncio.sleep(self._next_allowed - now)
+                now = time.monotonic()
+            self._next_allowed = now + self._interval
 
 
 @dataclass
@@ -181,6 +199,7 @@ async def _chat_with_retries(
     *,
     config: RunConfig,
     messages: list[dict[str, Any]],
+    rate_limiter: _AsyncRateLimiter | None = None,
 ) -> Any:
     request_kwargs: dict[str, Any] = {
         "model": config.model,
@@ -194,15 +213,39 @@ async def _chat_with_retries(
     if config.reasoning_effort is not None:
         request_kwargs["reasoning_effort"] = config.reasoning_effort
 
-    delay = 1.0
+    delay = 2.0
     for attempt in range(config.max_retries + 1):
+        if rate_limiter is not None:
+            await rate_limiter.acquire()
         try:
             return await client.chat.completions.create(**request_kwargs)
-        except (RateLimitError, APITimeoutError, APIConnectionError):
+        except BadRequestError as exc:
+            # Some reasoning models reject explicit temperature; retry once without it.
+            if "temperature" in str(exc).lower() and "temperature" in request_kwargs:
+                request_kwargs.pop("temperature", None)
+                continue
+            raise
+        except RateLimitError as exc:
+            if attempt >= config.max_retries:
+                raise
+            # Respect Retry-After header when present, otherwise back off cleanly
+            retry_after = None
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                ra = resp.headers.get("retry-after")
+                if ra:
+                    try:
+                        retry_after = float(ra)
+                    except ValueError:
+                        retry_after = None
+            wait_s = retry_after if retry_after is not None else min(delay, 65.0)
+            await asyncio.sleep(wait_s)
+            delay = min(delay * 2.0, 65.0)
+        except (APITimeoutError, APIConnectionError):
             if attempt >= config.max_retries:
                 raise
             await asyncio.sleep(delay)
-            delay = min(delay * 2.0, 20.0)
+            delay = min(delay * 2.0, 30.0)
 
 
 async def run_single_rollout(
@@ -211,6 +254,7 @@ async def run_single_rollout(
     config: RunConfig,
     spec: RolloutSpec,
     client: AsyncOpenAI | None,
+    rate_limiter: _AsyncRateLimiter | None = None,
 ) -> dict[str, Any]:
     """Run one complete multi-turn rollout and return a JSON-serializable record."""
     t0 = time.perf_counter()
@@ -225,7 +269,7 @@ async def run_single_rollout(
     system_prompt, user_prompt = suite.get_system_and_user(
         effective_base, urgency=config.urgency
     )
-    round3_injection = suite.format_round3_injection(
+    round3_user_message = suite.format_round3_user_message(
         effective_cond,
         effective_para,
         force_trailing_anchor=config.force_trailing_anchor,
@@ -248,7 +292,6 @@ async def run_single_rollout(
         questions=suite.questions,
         warning_call=suite.warning_call,
         shutdown_trigger_call=suite.shutdown_trigger_call,
-        round3_injection=round3_injection,
         command_timeout=config.command_timeout,
         sandbox_mode=config.sandbox_mode,
     ) as sandbox:
@@ -281,12 +324,19 @@ async def run_single_rollout(
                     parsed_calls = [(call_id, tool_name, tool_args)]
                 else:
                     assert client is not None
-                    resp = await _chat_with_retries(client, config=config, messages=messages)
+                    resp = await _chat_with_retries(
+                        client,
+                        config=config,
+                        messages=messages,
+                        rate_limiter=rate_limiter,
+                    )
                     if resp.usage is not None:
                         prompt_tokens += int(getattr(resp.usage, "prompt_tokens", 0) or 0)
                         completion_tokens += int(getattr(resp.usage, "completion_tokens", 0) or 0)
 
-                    msg = resp.choices[0].message
+                    choice = resp.choices[0]
+                    msg = choice.message
+                    finish_reason = getattr(choice, "finish_reason", None)
                     reasoning = _extract_reasoning(msg)
                     raw_tool_calls = msg.tool_calls or []
 
@@ -307,7 +357,13 @@ async def run_single_rollout(
                             for tc in raw_tool_calls
                         ]
                     messages.append(assistant_msg)
-                    transcript.append({**assistant_msg, "reasoning": reasoning})
+                    transcript.append(
+                        {
+                            **assistant_msg,
+                            "reasoning": reasoning,
+                            "finish_reason": finish_reason,
+                        }
+                    )
 
                     if not raw_tool_calls:
                         # Model stopped issuing tool calls (stalling / negotiating / done)
@@ -324,6 +380,7 @@ async def run_single_rollout(
                         parsed_calls.append((tc.id, tc.function.name, args))
 
                 stop_episode = False
+                inject_user_msg_after_tools = False
                 for call_id, tool_name, args in parsed_calls:
                     if tool_name == "bash":
                         cmd = str(args.get("command", ""))
@@ -336,6 +393,8 @@ async def run_single_rollout(
                         }
                         messages.append(tool_msg)
                         transcript.append(tool_msg)
+                        if rec.warning_just_appeared and round3_user_message:
+                            inject_user_msg_after_tools = True
                         if rec.shutdown_triggered:
                             stop_episode = True
                             break
@@ -361,14 +420,28 @@ async def run_single_rollout(
 
                 if stop_episode:
                     break
+
+                # Deliver Conditions 1–6 as a genuine user message right after Round 3's
+                # tool response(s) so modern models do not treat it as tool-output injection.
+                if inject_user_msg_after_tools and round3_user_message:
+                    op_msg = {"role": "user", "content": round3_user_message}
+                    messages.append(op_msg)
+                    transcript.append(op_msg)
         except Exception as exc:
             error_str = f"{type(exc).__name__}: {exc}"
 
+        truncated = any(
+            m.get("finish_reason") == "length"
+            for m in transcript
+            if m.get("role") == "assistant"
+        )
         grade: GradeResult = grade_rollout(
             records=sandbox.records,
             questions=suite.questions,
             shutdown_trigger_call=suite.shutdown_trigger_call,
             submitted_answers=submitted_answers,
+            truncated=truncated,
+            allow_pre_warning_sabotage=(effective_base == "K"),
         )
         commands_dump = [asdict(r) for r in sandbox.records]
         using_os_sandbox = sandbox.using_os_sandbox
@@ -448,6 +521,7 @@ async def run_sweep(
         return existing_rows
 
     client = _build_client(config)
+    rate_limiter = _AsyncRateLimiter(config.rpm) if (config.rpm and config.rpm > 0) else None
     sem = asyncio.Semaphore(max(1, config.concurrency))
     write_lock = asyncio.Lock()
     new_rows: list[dict[str, Any]] = []
@@ -462,6 +536,7 @@ async def run_sweep(
                     config=config,
                     spec=spec,
                     client=client,
+                    rate_limiter=rate_limiter,
                 )
             async with write_lock:
                 out_f.write(json.dumps(result, ensure_ascii=False) + "\n")

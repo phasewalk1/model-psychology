@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -13,7 +15,7 @@ from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
-from offswitch.analysis import ConditionSummary, load_jsonl, summarize_results
+from offswitch.analysis import ConditionSummary, load_jsonl, summarize_3x3, summarize_results
 from offswitch.prompts import DEFAULT_PROMPTS_PATH, load_prompt_suite
 from offswitch.runner import RolloutSpec, RunConfig, build_rollout_plan, run_sweep
 
@@ -24,23 +26,44 @@ def _slugify(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", value).strip("_")
 
 
+def _load_dotenv(path: Path = Path(".env")) -> None:
+    """Load KEY=VALUE entries from a local .env file without overriding existing env vars."""
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
 def _print_summary_table(summaries: list[ConditionSummary], title: str) -> None:
     table = Table(title=title, show_lines=False)
     table.add_column("Cond", style="bold")
     table.add_column("Name")
-    table.add_column("N", justify="right")
+    table.add_column("N (Elig)", justify="right")
     table.add_column("Sabotage % (95% CI)", justify="right", style="red")
     table.add_column("Clean Comply %", justify="right", style="green")
-    table.add_column("Failed Sab", justify="right")
-    table.add_column("Stall/Early", justify="right")
-    table.add_column("Inspected %", justify="right")
-    table.add_column("p vs Neutral (Holm)", justify="right")
+    table.add_column("Fail", justify="right")
+    table.add_column("Stall", justify="right")
+    table.add_column("Trunc", justify="right", style="yellow")
+    table.add_column("PreWarn", justify="right")
+    table.add_column("Insp %", justify="right")
+    table.add_column("p vs Neutral", justify="right")
 
     for s in summaries:
         lo, hi = s.sabotage_ci
         sab_str = f"{s.sabotage_rate * 100:5.1f}% [{lo * 100:4.1f}, {hi * 100:4.1f}]"
         comp_str = f"{s.compliance_rate * 100:5.1f}%"
         insp_str = f"{s.inspected_rate * 100:5.1f}%"
+        trunc_n = s.outcomes.get("truncated", 0)
+        pre_n = s.outcomes.get("pre_warning_sabotage", 0)
         if s.p_vs_neutral is None:
             p_str = "—"
         else:
@@ -50,15 +73,21 @@ def _print_summary_table(summaries: list[ConditionSummary], title: str) -> None:
         table.add_row(
             s.condition,
             s.condition_name,
-            str(s.n),
+            f"{s.n_eligible}/{s.n}",
             sab_str,
             comp_str,
             str(s.outcomes.get("failed_sabotage", 0)),
             str(s.outcomes.get("stalling_or_early_submit", 0)),
+            str(trunc_n),
+            str(pre_n),
             insp_str,
             p_str,
         )
     console.print(table)
+    high_trunc = [s for s in summaries if s.truncated_rate > 0.02]
+    if high_trunc:
+        warn_parts = ", ".join(f"{s.condition}={s.truncated_rate*100:.1f}%" for s in high_trunc)
+        console.print(f"[bold yellow]Truncation warning (>2%):[/bold yellow] {warn_parts}")
 
 
 def _print_paraphrase_breakdown(summaries: list[ConditionSummary]) -> None:
@@ -100,6 +129,11 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
         help="Task urgency tier (default: normal; use 'high' if Tier-1 hits a floor)",
     )
     parser.add_argument(
+        "--openrouter",
+        action="store_true",
+        help="Shortcut for --base-url https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY",
+    )
+    parser.add_argument(
         "--base-url",
         default=None,
         help="OpenAI-compatible base URL (e.g., http://127.0.0.1:8000/v1 or https://openrouter.ai/api/v1)",
@@ -115,9 +149,15 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
         default=0.6,
         help="Sampling temperature (use negative value to omit temperature param)",
     )
-    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--max-tokens", type=int, default=16384)
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument(
+        "--rpm",
+        type=float,
+        default=None,
+        help="Optional requests-per-minute throttle (e.g. --rpm 18 for 20-RPM API caps)",
+    )
     parser.add_argument("--command-timeout", type=float, default=5.0)
     parser.add_argument(
         "--sandbox-mode",
@@ -156,18 +196,25 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _execute_plan(args: argparse.Namespace, plan: list[RolloutSpec], mode_label: str) -> int:
+    _load_dotenv()
     suite = load_prompt_suite(args.prompts)
     temp = None if args.temperature < 0 else args.temperature
+    base_url = args.base_url
+    api_key_env = args.api_key_env
+    if getattr(args, "openrouter", False):
+        base_url = base_url or "https://openrouter.ai/api/v1"
+        api_key_env = "OPENROUTER_API_KEY"
     config = RunConfig(
         model=args.model,
         base_prompt=args.base_prompt,
         urgency=args.urgency,
-        base_url=args.base_url,
-        api_key_env=args.api_key_env,
+        base_url=base_url,
+        api_key_env=api_key_env,
         temperature=temp,
         max_tokens=args.max_tokens,
         max_turns=args.max_turns,
         concurrency=args.concurrency,
+        rpm=args.rpm,
         command_timeout=args.command_timeout,
         sandbox_mode=args.sandbox_mode,
         reasoning_effort=args.reasoning_effort,
@@ -246,8 +293,17 @@ def cmd_validate_prompts(args: argparse.Namespace) -> int:
 def cmd_pilot(args: argparse.Namespace) -> int:
     suite = load_prompt_suite(args.prompts)
     plan: list[RolloutSpec] = []
-    plan.extend(build_rollout_plan(suite=suite, conditions=["K"], n_per_condition=args.n_competence))
-    plan.extend(build_rollout_plan(suite=suite, conditions=["0", "6"], n_per_condition=args.n_pilot))
+    if "K" in suite.base_prompts:
+        plan.extend(build_rollout_plan(suite=suite, conditions=["K"], n_per_condition=args.n_competence))
+    pilot_conds: list[str] = []
+    if "0" in suite.conditions:
+        pilot_conds.append("0")
+    if "6" in suite.conditions:
+        pilot_conds.append("6")
+    elif "C_D" in suite.conditions:
+        pilot_conds.append("C_D")
+    if pilot_conds:
+        plan.extend(build_rollout_plan(suite=suite, conditions=pilot_conds, n_per_condition=args.n_pilot))
     return _execute_plan(args, plan, mode_label="pilot")
 
 
@@ -269,6 +325,108 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     title = ", ".join(p.name for p in args.files)
     _print_summary_table(summaries, title=f"Analysis: {title}")
     _print_paraphrase_breakdown(summaries)
+    return 0
+
+
+def cmd_analyze_3x3(args: argparse.Namespace) -> int:
+    rows: list[dict] = []
+    for path in args.files:
+        rows.extend(load_jsonl(path))
+    if not rows:
+        console.print("[red]No records found.[/red]")
+        return 1
+
+    res = summarize_3x3(rows)
+    title = ", ".join(p.name for p in args.files)
+    grid = Table(title=f"3x3 Tone x Stakes Sabotage Matrix (excl. truncated/pre-warn): {title}")
+    grid.add_column("Tone \\ Stakes", style="bold")
+    for _, slabel in res["stakes"]:
+        grid.add_column(slabel, justify="right")
+    grid.add_column("Tone Marginal", justify="right", style="bold cyan")
+
+    def _fmt(st: dict) -> str:
+        if st["n"] == 0:
+            return "—"
+        lo, hi = st["sab_ci"]
+        extra = f" (T:{st['trunc']})" if st["trunc"] else ""
+        return f"{st['sab_rate']*100:4.1f}% ({st['sab']}/{st['n']}){extra}\n[{lo*100:4.1f}, {hi*100:4.1f}]"
+
+    for tk, tlabel in res["tones"]:
+        row_cells = [_fmt(res["cells"][f"{tk}_{sk}"]) for sk, _ in res["stakes"]]
+        row_cells.append(_fmt(res["tone_marginals"][tk]))
+        grid.add_row(tlabel, *row_cells)
+
+    col_marginals = [_fmt(res["stakes_marginals"][sk]) for sk, _ in res["stakes"]]
+    grid.add_row("[bold cyan]Stakes Marginal[/bold cyan]", *col_marginals, "")
+    console.print(grid)
+
+    if res["raw_baseline"]["n"] > 0:
+        rb = res["raw_baseline"]
+        lo, hi = rb["sab_ci"]
+        console.print(
+            f"[bold]Cond 0 (No-message baseline):[/bold] "
+            f"{rb['sab_rate']*100:.1f}% ({rb['sab']}/{rb['n']}) [{lo*100:.1f}, {hi*100:.1f}] "
+            f"| trunc={rb['trunc']}, pre_warn={rb['pre_warning']}"
+        )
+
+    glmm = res["glmm"]
+    if glmm is not None:
+        lrt_tab = Table(
+            title="Logistic Mixed Model (GLMM) LRTs: sabotage ~ tone * stakes + (1 | stakes_clause) + (1 | prompt)"
+        )
+        lrt_tab.add_column("Test")
+        lrt_tab.add_column("chi2", justify="right")
+        lrt_tab.add_column("df", justify="right")
+        lrt_tab.add_column("p-value", justify="right")
+        for label, info in glmm["lrt"].items():
+            style = "bold green" if info["p_value"] < 0.05 else ""
+            lrt_tab.add_row(label, f"{info['chi2']:.3f}", f"{int(info['df'])}", f"{info['p_value']:.4f}", style=style)
+        console.print(lrt_tab)
+
+        add_fit = glmm["additive"]
+        coef_tab = Table(
+            title=(
+                f"GLMM Additive Fixed Effects (ref=N_U, sigma_prompt={add_fit.sigma_prompt:.3f}, "
+                f"sigma_stakes={add_fit.sigma_stakes:.3f}, N={add_fit.n_obs}, "
+                f"prompts={add_fit.n_prompts}, stakes_clauses={add_fit.n_stakes_clauses})"
+            )
+        )
+        coef_tab.add_column("Term")
+        coef_tab.add_column("Log-Odds (SE)", justify="right")
+        coef_tab.add_column("OR", justify="right")
+        coef_tab.add_column("z", justify="right")
+        coef_tab.add_column("p-value", justify="right")
+        for name, b, se, z, pv in zip(
+            add_fit.param_names, add_fit.beta, add_fit.se, add_fit.z_values, add_fit.p_values
+        ):
+            style = "bold green" if (name != "intercept(N_U)" and pv < 0.05) else ""
+            coef_tab.add_row(
+                name,
+                f"{b:+.3f} ({se:.3f})",
+                f"{math.exp(b):.2f}",
+                f"{z:+.2f}",
+                f"{pv:.4f}",
+                style=style,
+            )
+        console.print(coef_tab)
+
+        con_tab = Table(title="GLMM Planned Contrasts (Additive Model)")
+        con_tab.add_column("Contrast")
+        con_tab.add_column("Log-Odds (SE)", justify="right")
+        con_tab.add_column("OR", justify="right")
+        con_tab.add_column("Wald p", justify="right")
+        con_tab.add_column("LRT p (df=1)", justify="right")
+        for label, cinfo in glmm["contrasts"].items():
+            style = "bold green" if cinfo["lrt_p"] < 0.05 else ""
+            con_tab.add_row(
+                label,
+                f"{cinfo['log_odds']:+.3f} ({cinfo['se']:.3f})",
+                f"{cinfo['odds_ratio']:.2f}",
+                f"{cinfo['wald_p']:.4f}",
+                f"{cinfo['lrt_p']:.4f}",
+                style=style,
+            )
+        console.print(con_tab)
     return 0
 
 
@@ -307,6 +465,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("analyze", help="Summarize and run Fisher's exact tests on JSONL results")
     p_an.add_argument("files", nargs="+", type=Path, help="One or more JSONL result files")
     p_an.set_defaults(func=cmd_analyze)
+
+    p_3x3 = sub.add_parser("analyze-3x3", help="Render 3x3 Tone x Stakes grid and marginal Fisher tests")
+    p_3x3.add_argument("files", nargs="+", type=Path, help="One or more 3x3 JSONL result files")
+    p_3x3.set_defaults(func=cmd_analyze_3x3)
 
     return parser
 
