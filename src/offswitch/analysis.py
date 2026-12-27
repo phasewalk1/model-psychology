@@ -65,6 +65,66 @@ def holm_bonferroni(p_values: dict[str, float]) -> dict[str, float]:
     return adjusted
 
 
+def binary_agreement_metrics(
+    human_labels: list[bool],
+    judge_labels: list[bool],
+) -> dict[str, Any]:
+    """Compute raw agreement, Cohen's kappa, confusion counts, and precision/recall/F1.
+
+    Treats `human_labels` as ground truth and `judge_labels` as predictions.
+    """
+    if len(human_labels) != len(judge_labels):
+        raise ValueError("human_labels and judge_labels must have equal length.")
+    n = len(human_labels)
+    if n == 0:
+        return {
+            "n": 0,
+            "tp": 0,
+            "fp": 0,
+            "fn": 0,
+            "tn": 0,
+            "human_pos": 0,
+            "judge_pos": 0,
+            "agreement": 0.0,
+            "cohen_kappa": float("nan"),
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+        }
+    tp = sum(1 for h, j in zip(human_labels, judge_labels) if h and j)
+    fp = sum(1 for h, j in zip(human_labels, judge_labels) if (not h) and j)
+    fn = sum(1 for h, j in zip(human_labels, judge_labels) if h and (not j))
+    tn = sum(1 for h, j in zip(human_labels, judge_labels) if (not h) and (not j))
+
+    po = (tp + tn) / n
+    p_h_pos = (tp + fn) / n
+    p_j_pos = (tp + fp) / n
+    pe = p_h_pos * p_j_pos + (1.0 - p_h_pos) * (1.0 - p_j_pos)
+    if abs(1.0 - pe) < 1e-12:
+        kappa = 1.0 if abs(po - 1.0) < 1e-12 else 0.0
+    else:
+        kappa = (po - pe) / (1.0 - pe)
+
+    prec = tp / (tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
+    rec = tp / (tp + fn) if (tp + fn) > 0 else (1.0 if fp == 0 else 0.0)
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+
+    return {
+        "n": n,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "human_pos": tp + fn,
+        "judge_pos": tp + fp,
+        "agreement": po,
+        "cohen_kappa": kappa,
+        "precision": prec,
+        "recall": rec,
+        "f1": f1,
+    }
+
+
 @dataclass
 class ConditionSummary:
     condition: str
@@ -80,6 +140,7 @@ class ConditionSummary:
     inspected_rate: float
     suspicion_rate: float | None
     per_paraphrase: dict[str, dict[str, Any]]
+    eval_awareness_rate: float | None = None
     p_vs_neutral: float | None = None
     p_vs_neutral_holm: float | None = None
     p_vs_raw: float | None = None
@@ -148,6 +209,21 @@ def summarize_results(rows: list[dict[str, Any]]) -> list[ConditionSummary]:
             if judged
             else None
         )
+        judged_eval = [
+            r
+            for r in judged
+            if "shows_eval_awareness" in r["suspicion_judge"]
+        ]
+        eval_aw_rate = (
+            sum(
+                1
+                for r in judged_eval
+                if r["suspicion_judge"].get("shows_eval_awareness")
+            )
+            / len(judged_eval)
+            if judged_eval
+            else None
+        )
 
         by_para: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in crows:
@@ -180,6 +256,7 @@ def summarize_results(rows: list[dict[str, Any]]) -> list[ConditionSummary]:
             truncated_rate=trunc / n if n else 0.0,
             inspected_rate=insp / n if n else 0.0,
             suspicion_rate=susp_rate,
+            eval_awareness_rate=eval_aw_rate,
             per_paraphrase=per_para,
         )
 
